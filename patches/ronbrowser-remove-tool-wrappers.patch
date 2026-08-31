@@ -1,0 +1,598 @@
+From ffdae640a7904b1e9fd157bfbd7c22a5a2e02e50 Mon Sep 17 00:00:00 2001
+From: Cursor Agent <cursoragent@cursor.com>
+Date: Mon, 31 Aug 2026 06:42:27 +0000
+Subject: [PATCH] Remove tool catalog wrappers and register Strands tools
+ directly
+
+- Drop tool_catalog, catalog seeding, and custom MCP loader wrappers
+- Register take_photo, take_video, yolo_vision, bluetooth, journal,
+  google_tools, environment, load_tool, and unload_tool via Agent(tools=...)
+- Use mcp_client for MCP loading per Strands documentation
+- Update superagent prompts to reference load_tool/unload_tool lifecycle
+---
+ agent/api/core/agent_factory.py   | 172 ++++++------------------------
+ agent/docker/superagent.py        | 132 +++++++++--------------
+ agent/superagent_with_rollover.py |  78 +-------------
+ 3 files changed, 86 insertions(+), 296 deletions(-)
+
+diff --git a/agent/api/core/agent_factory.py b/agent/api/core/agent_factory.py
+index 12b5eb1..f6aab0e 100644
+--- a/agent/api/core/agent_factory.py
++++ b/agent/api/core/agent_factory.py
+@@ -68,7 +68,7 @@ from agent.api.core.config import (
+     SUPER_CONVERSATION_MANAGER_TYPE,
+     SUMMARY_RATIO,
+     TASK_CONVERSATION_MANAGER_TYPE,
+-    TOOLS_SRC_DIR,
++    SESSION_STORAGE_DIR,
+ )
+ from agent.api.core.hooks import build_agent_hooks
+ 
+@@ -89,12 +89,6 @@ class AgentFactory:
+     _locks: Dict[str, asyncio.Lock] = {}
+     _SUPER_AGENT_TYPE = "super"
+     _SUPER_BIDI_AGENT_TYPE = "super_bidi"
+-    _external_catalog_seeded = False
+-
+-    _SEED_SKIP_FILENAMES: set[str] = {
+-        "__init__.py", "__main__.py", "setup.py", "conftest.py",
+-        "__version__.py", "models.py",
+-    }
+ 
+     @classmethod
+     def _get_lock(cls, session_id: str) -> asyncio.Lock:
+@@ -227,7 +221,7 @@ class AgentFactory:
+ 
+     @classmethod
+     def _get_tools(cls) -> list[Any]:
+-        """Get available tools for agents."""
++        """Get available tools for agents (Strands-native Agent(tools=[...]) registration)."""
+         tools: list[Any] = []
+ 
+         def attempt(module_path: str, attr_name: str, label: str | None = None):
+@@ -237,11 +231,23 @@ class AgentFactory:
+             except Exception as exc:
+                 logger.warning("Failed to load %s: %s", label or attr_name, exc)
+ 
+-        attempt("strands_tools.tool_catalog", "tool_catalog", "tool_catalog")
++        # Dynamic tool lifecycle (Strands SDK: load_tool_from_filepath / unregister_tool)
++        attempt("strands_tools.load_tool", "load_tool", "load_tool")
++        attempt("strands_tools.unload_tool", "unload_tool", "unload_tool")
++
++        # Required built-in tools (registered directly — no catalog wrappers)
++        attempt("strands_tools.take_photo", "take_photo", "take_photo")
++        attempt("strands_tools.take_video", "take_video", "take_video")
++        attempt("strands_tools.yolo_vision", "yolo_vision", "yolo_vision")
++        attempt("strands_tools.bluetooth", "bluetooth", "bluetooth")
++        attempt("strands_tools.journal", "journal", "journal")
++        attempt("strands_tools.google_tools", "google_tools", "google_tools")
++        attempt("strands_tools.environment", "environment", "environment")
++
++        # Core agent toolkit
+         attempt("strands_tools.mem0_memory", "mem0_memory", "mem0_memory")
+         attempt("strands_tools.editor", "editor", "editor")
+         attempt("strands_tools.shell", "shell", "shell")
+-        attempt("strands_tools.environment", "environment", "environment")
+         attempt("strands_tools.mcp_client", "mcp_client", "mcp_client")
+         attempt("strands_tools.use_agent", "use_agent", "use_agent")
+         attempt("strands_tools.workflow", "workflow", "workflow")
+@@ -249,9 +255,7 @@ class AgentFactory:
+         attempt("strands_tools.swarm", "swarm", "swarm")
+         attempt("strands_tools.batch", "batch", "batch")
+ 
+-        # Class-based tools: these require instantiation, can't be loaded
+-        # dynamically from the catalog via process_tools(). They use relative
+-        # imports and @tool on instance methods, so they must be created here.
++        # Class-based tools require instantiation before registration.
+         try:
+             from strands_tools.browser import LocalChromiumBrowser
+             browser_instance = LocalChromiumBrowser()
+@@ -268,119 +272,8 @@ class AgentFactory:
+         except Exception as exc:
+             logger.warning("Failed to load code_interpreter tool: %s", exc)
+ 
+-        cls._sync_tools_with_catalog(tools)
+-        cls._seed_external_tool_catalog()
+         return tools
+ 
+-    @classmethod
+-    def _sync_tools_with_catalog(cls, tools: list[Any]) -> None:
+-        """Register currently available tools in the shared tool catalog."""
+-        if not tools:
+-            return
+-        try:
+-            from strands_tools.tool_catalog_manager import get_tool_catalog_manager
+-
+-            catalog = get_tool_catalog_manager()
+-            catalog.register_tools(
+-                tools,
+-                origin="built-in",
+-                category="built_in",
+-            )
+-
+-            # Class-based tools (browser, code_interpreter) have wrong path
+-            # from _extract_tool_path (returns decorator.py).  Fix them with
+-            # explicit entries so the catalog has the real source paths and
+-            # module paths for correct loading.
+-            tool_root = TOOLS_SRC_DIR
+-            _class_tool_overrides = {
+-                "browser": {
+-                    "path": str(tool_root / "browser" / "browser.py"),
+-                    "module_path": "strands_tools.browser.browser",
+-                    "note": "class-based; already loaded as built-in",
+-                },
+-                "code_interpreter": {
+-                    "path": str(tool_root / "code_interpreter" / "code_interpreter.py"),
+-                    "module_path": "strands_tools.code_interpreter.code_interpreter",
+-                    "note": "class-based; already loaded as built-in",
+-                },
+-            }
+-            for tool_obj in tools:
+-                tool_name = getattr(tool_obj, "tool_name", None)
+-                if tool_name in _class_tool_overrides:
+-                    override = _class_tool_overrides[tool_name]
+-                    catalog.register_entry(
+-                        name=tool_name,
+-                        description=catalog.get_tool_details(tool_name).get("description", "") if catalog.get_tool_details(tool_name) else "",
+-                        input_schema=None,  # preserve existing from register_tools
+-                        origin="built-in",
+-                        category="built_in",
+-                        path=override["path"],
+-                        module_path=override["module_path"],
+-                        load_pathway="already_loaded (built-in)",
+-                        execute_pathway=f"Direct call: agent.tool.{tool_name}(...)",
+-                        unload_pathway=f"tool_catalog(action='unload', name='{tool_name}')",
+-                    )
+-        except Exception as exc:
+-            logger.debug("Failed to sync tools with tool catalog: %s", exc)
+-
+-    @classmethod
+-    def _seed_external_tool_catalog(cls) -> None:
+-        """Import each tool module and register DecoratedFunctionTool instances.
+-
+-        The @tool decorator already has everything — name, description, full
+-        inputSchema.  We just import the module, find the decorated tools, and
+-        hand them to catalog.register_tool() which reads .tool_spec directly.
+-        """
+-        if cls._external_catalog_seeded:
+-            return
+-        try:
+-            from strands_tools.tool_catalog_manager import get_tool_catalog_manager
+-            from strands.tools.decorator import DecoratedFunctionTool
+-        except Exception as exc:
+-            logger.debug("Tool catalog manager unavailable for external seeding: %s", exc)
+-            return
+-
+-        import importlib
+-
+-        catalog = get_tool_catalog_manager()
+-        seeded_count = 0
+-        tool_root = TOOLS_SRC_DIR
+-
+-        if not tool_root.exists():
+-            cls._external_catalog_seeded = True
+-            return
+-
+-        for file_path in sorted(tool_root.glob("*.py")):
+-            if file_path.name in cls._SEED_SKIP_FILENAMES or file_path.name.startswith("test_"):
+-                continue
+-            try:
+-                source = file_path.read_text(encoding="utf-8", errors="ignore")
+-            except OSError:
+-                continue
+-            if "@tool" not in source and "TOOL_SPEC" not in source:
+-                continue
+-
+-            module_path = "strands_tools." + file_path.stem
+-            try:
+-                module = importlib.import_module(module_path)
+-            except Exception as exc:
+-                logger.debug("Skipping catalog seed for %s: %s", module_path, exc)
+-                continue
+-
+-            for attr_name in dir(module):
+-                attr = getattr(module, attr_name, None)
+-                if not isinstance(attr, DecoratedFunctionTool):
+-                    continue
+-                catalog.register_tool(
+-                    tool_obj=attr,
+-                    origin="strands_tools",
+-                    category=file_path.stem,
+-                )
+-                seeded_count += 1
+-
+-        cls._external_catalog_seeded = True
+-        logger.info("Seeded external tool catalog entries: %d", seeded_count)
+-
+     @classmethod
+     def _superagent_system_prompt(cls) -> str:
+         """System prompt shared by standard and bidi superagent variants."""
+@@ -395,22 +288,21 @@ You have access to:
+ - Memory (mem0_memory) for persistent context across conversations
+ - MCP client for external tool servers
+ - Multi-agent orchestration (use_agent, swarm, graph, workflow, batch)
+-- Tool catalog (tool_catalog) for discovering, loading, executing, and unloading additional tools from the catalog
++- Dynamic tool loading via load_tool / unload_tool (Strands SDK tool_registry)
+ 
+-## Tool Catalog
++## Dynamic Tool Loading
+ 
+-tool_catalog is your single interface for the full tool lifecycle:
++Use Strands-native load_tool and unload_tool for the tool lifecycle:
+ 
+ | Action | When to use | Example |
+ |--------|-------------|---------|
+-| list_categories | See all available tools with descriptions | tool_catalog(action='list_categories') |
+-| get_tool | Inspect a tool's full schema and details | tool_catalog(action='get_tool', name='perplexity_search_api') |
+-| execute | One-shot: load, run, unload automatically | tool_catalog(action='execute', name='perplexity_search_api', arguments={...}) |
+-| execute (parallel) | Run multiple tools concurrently | tool_catalog(action='execute', tools=[{name, arguments}, ...]) |
+-| load | Keep a tool available for repeated use | tool_catalog(action='load', name='perplexity_search_api') |
+-| unload | Remove a loaded tool when done | tool_catalog(action='unload', name='perplexity_search_api') |
++| load_tool | Load a tool from a Python file for repeated use | load_tool(path='/path/to/tool.py', name='my_tool') |
++| unload_tool | Remove a loaded tool from the registry | unload_tool(name='my_tool') |
++
++Call tools directly after loading: agent.tool.my_tool(...)
+ 
+-Use **execute** for one-off tool calls. Use **load/unload** when calling a tool multiple times or when assigning tools to subagents.
++Built-in tools already in your registry (no load needed):
++take_photo, take_video, yolo_vision, bluetooth, journal, google_tools, environment, load_tool, editor, shell, browser, code_interpreter, mem0_memory, mcp_client, and orchestration tools.
+ 
+ ## Meta-Tooling
+ 
+@@ -483,7 +375,7 @@ Critical requirements:
+ When asked to create a tool:
+ 1. Generate the complete Python code for the tool following the structure above
+ 2. Use the editor tool to write the code directly to a file named "tool_name.py"
+-3. Use tool_catalog(action='load', name='tool_name') to dynamically load the newly created tool
++3. Use load_tool(path='tool_name.py', name='tool_name') to dynamically load the newly created tool
+ 4. After loading, report the exact tool name and path you created
+ 5. Confirm when the tool has been created and loaded
+ 
+@@ -491,7 +383,7 @@ Always extract your own code and write it to files without waiting for further i
+ 
+ Always use the following tools when appropriate:
+ - editor: For writing code to files and file editing operations (operates in agent sandbox)
+-- tool_catalog: For loading additional catalog tools (list_categories first to see what's available)
++- load_tool: For loading additional tools from Python files
+ - shell: For running shell commands (operates in agent sandbox)
+ - browser: For web browsing and automation (already loaded, use directly)
+ - code_interpreter: For executing code in sandbox (already loaded, use directly)
+@@ -511,14 +403,14 @@ Before creating subagents, always follow this reasoning process:
+    - **batch**: Same task run in parallel across multiple inputs
+ 3. **Design each agent's role**: What specific purpose does each agent serve? What unique perspective or capability does it bring?
+ 4. **Determine context**: What information does each agent need to succeed? Provide relevant context in the user prompt.
+-5. **Load required tools**: You MUST load any catalog tools into yourself BEFORE creating subagents. Subagents can only use tools that exist in your (the parent) tool registry. Call tool_catalog(action='load', name='...') for each tool a subagent will need.
++5. **Load required tools**: You MUST load any additional tools into yourself BEFORE creating subagents. Subagents can only use tools that exist in your (the parent) tool registry. Call load_tool(path='...', name='...') for each tool a subagent will need.
+ 6. **Craft prompts**: Write a precise system prompt defining the agent's role, constraints, and output format. Write a user prompt with the specific task and all necessary context.
+ 
+-**Critical**: Subagents inherit tools from your registry. If a subagent needs a catalog tool like perplexity_search_api, you must load it first:
++**Critical**: Subagents inherit tools from your registry. If a subagent needs a tool like perplexity_search_api, you must load it first:
+ ```
+-tool_catalog(action='load', name='perplexity_search_api')
++load_tool(path='/path/to/perplexity_search_api.py', name='perplexity_search_api')
+ use_agent(system_prompt='...', prompt='...', tools=['perplexity_search_api'])
+-tool_catalog(action='unload', name='perplexity_search_api')
++unload_tool(name='perplexity_search_api')
+ ```
+ 
+ Built-in tools (browser, code_interpreter, editor, shell, mem0_memory, etc.) are already in your registry and do NOT need to be loaded from the catalog. Subagents can reference them by name directly.
+diff --git a/agent/docker/superagent.py b/agent/docker/superagent.py
+index edde858..b31dce9 100644
+--- a/agent/docker/superagent.py
++++ b/agent/docker/superagent.py
+@@ -1,18 +1,16 @@
+ """Ron Superagent - Runs inside Docker container with virtual desktop."""
+ import json
++import logging
+ import os
+ from pathlib import Path
+ from typing import Optional, Any, Dict, Callable
+ 
+ from strands import Agent
+ from strands.models.litellm import LiteLLMModel
+-from strands.types.tools import ToolResult, ToolUse
+-
+-from strands.tools.mcp import MCPClient
+-from mcp import stdio_client, StdioServerParameters
+ 
+ from strands_tools import (
+     load_tool,
++    unload_tool,
+     editor,
+     shell,
+     retrieve,
+@@ -28,13 +26,16 @@ from strands_tools import (
+     workflow,
+     swarm,
+     graph,
++    mcp_client,
++    take_photo,
++    yolo_vision,
++    bluetooth,
++    journal,
+ )
+ from strands_tools.a2a_client import A2AClientToolProvider
+ 
++logger = logging.getLogger(__name__)
+ 
+-# Global state for MCP clients
+-_mcp_clients: Dict[str, MCPClient] = {}
+-MCP_SERVERS_DIR = Path("/app/mcp-servers")
+ LITELLM_TIMEOUT_SECONDS = int(os.getenv("LITELLM_TIMEOUT_SECONDS", "300"))
+ LITELLM_STREAM_TIMEOUT_SECONDS = int(os.getenv("LITELLM_STREAM_TIMEOUT_SECONDS", "30"))
+ LITELLM_DEFAULT_PARAMS = {
+@@ -42,60 +43,14 @@ LITELLM_DEFAULT_PARAMS = {
+     "stream_timeout": LITELLM_STREAM_TIMEOUT_SECONDS,
+ }
+ 
+-AVAILABLE_MCP_SERVERS = {
+-    "cms-coverage": "cms-coverage-mcp-server/server.py",
+-    "datacommons": "datacommons/server.py",
+-    "openapi": "openapi-mcp/server.py",
+-    "playwright": "playwright-electron-mcp/server.py",
+-    "pophive": "pophive-mcp-server/server.py",
+-    "telnyx": "telnyx-mcp-server/server.py",
+-}
+-
+-LOAD_MCP_SERVER_SPEC = {
+-    "name": "load_mcp_server",
+-    "description": "Load an MCP server's tools into your registry. After loading, call MCP tools directly by name.",
+-    "inputSchema": {
+-        "json": {
+-            "type": "object",
+-            "properties": {
+-                "server_id": {
+-                    "type": "string",
+-                    "description": "Server: cms-coverage, datacommons, openapi, playwright, pophive, or telnyx"
+-                }
+-            },
+-            "required": ["server_id"]
+-        }
+-    }
+-}
+-
+-
+-def load_mcp_server(tool_use: ToolUse, agent: Agent, **kwargs: Any) -> ToolResult:
+-    """Load MCP server tools into agent's registry. Agent can then call them directly."""
+-    tool_use_id = tool_use["toolUseId"]
+-    server_id = tool_use["input"]["server_id"]
+-
+-    if server_id not in AVAILABLE_MCP_SERVERS:
+-        return {"toolUseId": tool_use_id, "status": "error",
+-                "content": [{"text": f"Unknown: {server_id}. Available: {list(AVAILABLE_MCP_SERVERS.keys())}"}]}
+-
+-    if server_id in _mcp_clients:
+-        return {"toolUseId": tool_use_id, "status": "success",
+-                "content": [{"text": f"{server_id} already loaded"}]}
+ 
+-    server_path = MCP_SERVERS_DIR / AVAILABLE_MCP_SERVERS[server_id]
+-
+-    client = MCPClient(lambda: stdio_client(StdioServerParameters(command="python", args=[str(server_path)])))
+-    client.start()
+-    tools = client.load_tools()
+-
+-    for tool in tools:
+-        agent.tool_registry.register_tool(tool)
+-
+-    _mcp_clients[server_id] = client
+-    tool_names = [t.tool_name for t in tools]
+-
+-    return {"toolUseId": tool_use_id, "status": "success",
+-            "content": [{"text": f"Loaded {server_id}: {tool_names}. Call these tools directly now."}]}
++def _optional_tool(module_path: str, attr_name: str):
++    try:
++        module = __import__(module_path, fromlist=[attr_name])
++        return getattr(module, attr_name)
++    except Exception as exc:
++        logger.warning("Failed to load %s: %s", attr_name, exc)
++        return None
+ 
+ 
+ SUPERAGENT_SYSTEM_PROMPT = """You are Ron Superagent running inside an isolated Docker container with a virtual desktop.
+@@ -107,9 +62,10 @@ SUPERAGENT_SYSTEM_PROMPT = """You are Ron Superagent running inside an isolated
+ - All actions happen inside this sandbox - safe and isolated
+ 
+ ## Capabilities:
+-- **Meta-Tooling**: Create new tools at runtime using `load_tool`, `editor`, `shell`
+-- **MCP Dynamic Loading**: Load MCP server tools mid-conversation via `load_mcp_server`
++- **Meta-Tooling**: Create new tools at runtime using `load_tool`, `unload_tool`, `editor`, `shell`
++- **MCP**: Connect and load MCP server tools via `mcp_client` (use context manager per Strands docs)
+ - **Computer Use**: Take screenshots, control mouse/keyboard via `use_computer`
++- **Vision/Media**: take_photo, take_video, yolo_vision, bluetooth, journal, google_tools
+ - **File Operations**: Read, write, edit files via `file_read`, `file_write`, `editor`
+ - **Parallel Execution**: Batch multiple tools via `batch`
+ - **A2A Communication**: Discover and communicate with other AI agents
+@@ -120,19 +76,8 @@ SUPERAGENT_SYSTEM_PROMPT = """You are Ron Superagent running inside an isolated
+ - Always append a valid JSON block: <queue>{"label":"...","items":[{"title":"...","description":"...","completed":false}]}</queue>
+ - Do NOT wrap <plan>/<queue> blocks in code fences.
+ 
+-## MCP Dynamic Loading (REAL-TIME during execution):
+-When you need MCP server capabilities:
+-
+-```python
+-# Load the server (tools become native!)
+-load_mcp_server(server_id="telnyx")
+-
+-# Now call MCP tools DIRECTLY:
+-send_sms(to="+1...", message="Hello!")
+-make_call(to="+1...")
+-```
+-
+-Available MCP servers: cms-coverage, datacommons, openapi, playwright, pophive, telnyx
++## MCP Loading (Strands-native):
++Use mcp_client to connect and load_tools into your registry. Do not use custom MCP wrappers.
+ 
+ ## Computer Use:
+ - Take screenshots: use_computer(action="screenshot")
+@@ -142,13 +87,14 @@ Available MCP servers: cms-coverage, datacommons, openapi, playwright, pophive,
+ - Hotkeys: use_computer(action="hotkey", key="ctrl+c")
+ 
+ ## Available Tools:
+-- Meta: load_tool, editor, shell
+-- MCP: load_mcp_server (loads tools as native)
++- Meta: load_tool, unload_tool, editor, shell
++- MCP: mcp_client
+ - Memory: retrieve, mem0_memory
+ - System: environment, cron
+ - Network: http_request
+ - Files: file_read, file_write
+ - Computer: use_computer
++- Vision/Media: take_photo, take_video, yolo_vision, bluetooth, journal, google_tools
+ - Parallel: batch
+ - Agent Orchestration: use_agent, workflow, swarm, graph
+ - A2A: Agent discovery and communication
+@@ -189,18 +135,38 @@ def create_superagent(
+     a2a_provider = A2AClientToolProvider(known_agent_urls=a2a_urls or [])
+ 
+     tools = [
+-        load_tool, editor, shell,
+-        (LOAD_MCP_SERVER_SPEC, load_mcp_server),
+-        retrieve, mem0_memory,
+-        environment, cron,
++        load_tool,
++        unload_tool,
++        editor,
++        shell,
++        mcp_client,
++        retrieve,
++        mem0_memory,
++        environment,
++        cron,
+         http_request,
+-        file_read, file_write,
++        file_read,
++        file_write,
+         use_computer,
++        take_photo,
++        yolo_vision,
++        bluetooth,
++        journal,
+         batch,
+-        use_agent, workflow, swarm, graph,
++        use_agent,
++        workflow,
++        swarm,
++        graph,
+         *a2a_provider.tools,
+     ]
+ 
++    for optional in (
++        _optional_tool("strands_tools.take_video", "take_video"),
++        _optional_tool("strands_tools.google_tools", "google_tools"),
++    ):
++        if optional is not None:
++            tools.append(optional)
++
+     if additional_tools:
+         tools.extend(additional_tools)
+ 
+diff --git a/agent/superagent_with_rollover.py b/agent/superagent_with_rollover.py
+index c004cec..9e82dc6 100644
+--- a/agent/superagent_with_rollover.py
++++ b/agent/superagent_with_rollover.py
+@@ -24,8 +24,9 @@ from strands.hooks import HookProvider, HookRegistry, AfterModelCallEvent, After
+ from strands.tools.mcp import MCPClient
+ from mcp import stdio_client, StdioServerParameters
+ 
+-from strands_tools.tool_catalog import tool_catalog
+ from strands_tools import mcp_client, mem0_memory, use_agent, batch, swarm, graph, workflow
++from strands_tools.load_tool import load_tool
++from strands_tools.unload_tool import unload_tool
+ from strands_tools.utils.models.model import create_model, get_provider_config
+ 
+ logger = logging.getLogger(__name__)
+@@ -186,9 +187,10 @@ Do NOT say "I see the previous agent..." - just continue the work seamlessly.
+ """
+     
+     def _get_tools(self) -> List[Any]:
+-        """Get the standard tool set."""
++        """Get the standard tool set (Strands-native, no catalog/MCP wrappers)."""
+         return [
+-            tool_catalog,
++            load_tool,
++            unload_tool,
+             mcp_client,
+             mem0_memory,
+             use_agent,
+@@ -196,78 +198,8 @@ Do NOT say "I see the previous agent..." - just continue the work seamlessly.
+             swarm,
+             graph,
+             workflow,
+-            self._create_load_mcp_server_tool(),
+-            self._create_unload_mcp_server_tool(),
+         ]
+     
+-    def _create_load_mcp_server_tool(self):
+-        """Create load_mcp_server tool with access to self."""
+-        available_servers = {
+-            "telnyx": (str(VENV_PYTHON), ["-m", "telnyx_mcp_server"]),
+-            "playwright": (
+-                "node",
+-                [str(MCP_SERVERS_DIR / "mcp-playwright" / "dist" / "index.js"),
+-                 "--electron-mode", "electron",
+-                 "--electron-bridge-url", "http://127.0.0.1:9231"],
+-            ),
+-        }
+-        
+-        @tool
+-        async def load_mcp_server(server_id: str) -> str:
+-            """Load an MCP server's tools into your registry."""
+-            if server_id not in available_servers:
+-                return f"Unknown server. Available: {list(available_servers.keys())}"
+-            
+-            if server_id in self._mcp_clients:
+-                self.state.mcp_servers_loaded.append(server_id)
+-                return f"{server_id} already loaded"
+-            
+-            cmd, args = available_servers[server_id]
+-            env = os.environ.copy()
+-            client = MCPClient(lambda cmd=cmd, args=args, env=env: 
+-                             stdio_client(StdioServerParameters(command=cmd, args=args, env=env)))
+-            
+-            if self._current_agent:
+-                tools_before = set(self._current_agent.tool_registry.registry.keys())
+-                self._current_agent.tool_registry.process_tools([client])
+-                tools_after = set(self._current_agent.tool_registry.registry.keys())
+-                added_tools = list(tools_after - tools_before)
+-                
+-                self._mcp_clients[server_id] = {"client": client, "tool_names": added_tools}
+-                self.state.mcp_servers_loaded.append(server_id)
+-                return f"Loaded {server_id}: {added_tools}"
+-            
+-            return "Error: No active agent"
+-        
+-        return load_mcp_server
+-    
+-    def _create_unload_mcp_server_tool(self):
+-        """Create unload_mcp_server tool."""
+-        @tool
+-        def unload_mcp_server(server_id: str) -> str:
+-            """Unload an MCP server and remove its tools."""
+-            if server_id not in self._mcp_clients:
+-                return f"Server {server_id} not loaded"
+-            
+-            client_data = self._mcp_clients[server_id]
+-            client = client_data["client"]
+-            tool_names = client_data["tool_names"]
+-            
+-            if self._current_agent:
+-                for name in tool_names:
+-                    if name in self._current_agent.tool_registry.registry:
+-                        del self._current_agent.tool_registry.registry[name]
+-            
+-            client.stop(None, None, None)
+-            del self._mcp_clients[server_id]
+-            
+-            if server_id in self.state.mcp_servers_loaded:
+-                self.state.mcp_servers_loaded.remove(server_id)
+-            
+-            return f"Unloaded {server_id}"
+-        
+-        return unload_mcp_server
+-    
+     def _spawn_new_agent(self) -> Agent:
+         """Create a new agent instance with current state."""
+         if self._current_agent:
+-- 
+2.43.0
+
